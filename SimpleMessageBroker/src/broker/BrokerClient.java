@@ -29,12 +29,15 @@ public class BrokerClient {
     private final String host;
     private final int port;
     private final MessageListener listener;
+    private final long heartbeatIntervalMs;
 
     private Socket socket;
     private PrintWriter out;
     private BufferedReader in;
     private Thread readerThread;
+    private ScheduledExecutorService heartbeatExecutor;
     private volatile boolean connected = false;
+    private volatile long lastPongTime;
 
     /** 同步响应队列：后台 reader 线程将 OK/ERROR 行放入此队列 */
     private final BlockingQueue<String> responseQueue = new LinkedBlockingQueue<>();
@@ -46,10 +49,16 @@ public class BrokerClient {
      * @param listener 消息回调（可为 null，仅发布消息时无需回调）
      */
     public BrokerClient(String clientId, String host, int port, MessageListener listener) {
+        this(clientId, host, port, listener, 3000);
+    }
+
+    public BrokerClient(String clientId, String host, int port, MessageListener listener,
+                        long heartbeatIntervalMs) {
         this.clientId = clientId;
         this.host = host;
         this.port = port;
         this.listener = listener;
+        this.heartbeatIntervalMs = heartbeatIntervalMs;
     }
 
     /**
@@ -60,12 +69,14 @@ public class BrokerClient {
         out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), "UTF-8"), true);
         in = new BufferedReader(new InputStreamReader(socket.getInputStream(), "UTF-8"));
         connected = true;
+        lastPongTime = System.currentTimeMillis();
 
         // 启动后台读取线程，唯一从 Socket 读取数据的线程
         readerThread = new Thread(this::readMessages, clientId + "-Reader");
         readerThread.setDaemon(true);
         readerThread.start();
 
+        startHeartbeat();
         System.out.println("[" + clientId + "] 已连接到 Broker " + host + ":" + port);
     }
 
@@ -103,19 +114,40 @@ public class BrokerClient {
      */
     public void disconnect() {
         connected = false;
+        if (heartbeatExecutor != null) heartbeatExecutor.shutdownNow();
         try { sendCommand("QUIT"); } catch (Exception e) {}
         if (readerThread != null) readerThread.interrupt();
+        try { if (socket != null && !socket.isClosed()) socket.close(); } catch (IOException e) {}
         try { if (in != null) in.close(); } catch (IOException e) {}
         try { if (out != null) out.close(); } catch (Exception e) {}
-        try { if (socket != null && !socket.isClosed()) socket.close(); } catch (IOException e) {}
         System.out.println("[" + clientId + "] 已断开连接");
     }
 
     // ---- 内部方法 ----
 
-    private void sendCommand(String cmd) {
+    private synchronized void sendCommand(String cmd) {
+        if (out == null) {
+            throw new IllegalStateException("客户端尚未连接");
+        }
         out.println(cmd);
         out.flush();
+    }
+
+    private void startHeartbeat() {
+        heartbeatExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, clientId + "-Heartbeat");
+            thread.setDaemon(true);
+            return thread;
+        });
+        heartbeatExecutor.scheduleAtFixedRate(() -> {
+            if (connected) {
+                try {
+                    sendCommand("PING");
+                } catch (Exception e) {
+                    connected = false;
+                }
+            }
+        }, heartbeatIntervalMs, heartbeatIntervalMs, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -149,6 +181,8 @@ public class BrokerClient {
                     } catch (Exception e) {
                         System.err.println("[" + clientId + "] 解析消息失败: " + e.getMessage());
                     }
+                } else if (line.equals("PONG")) {
+                    lastPongTime = System.currentTimeMillis();
                 } else {
                     // 同步响应（OK/ERROR），放入队列供 subscribe/publish/unsubscribe 消费
                     responseQueue.put(line);
@@ -161,5 +195,13 @@ public class BrokerClient {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    public boolean isConnected() {
+        return connected && socket != null && !socket.isClosed();
+    }
+
+    public long getLastPongTime() {
+        return lastPongTime;
     }
 }

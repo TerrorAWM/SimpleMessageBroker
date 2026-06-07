@@ -18,6 +18,8 @@ import java.util.concurrent.*;
 public class MessageBroker {
 
     private final int port;
+    private final long heartbeatTimeoutMs;
+    private final long heartbeatCheckIntervalMs;
     private ServerSocket serverSocket;
     private volatile boolean running = false;
 
@@ -29,12 +31,19 @@ public class MessageBroker {
 
     private Thread acceptThread;
     private Thread dispatchThread;
+    private Thread heartbeatMonitorThread;
 
     // 所有客户端连接的集合，用于清理
     private final Set<ClientHandler> allClients = ConcurrentHashMap.newKeySet();
 
     public MessageBroker(int port) {
+        this(port, 15000, 3000);
+    }
+
+    public MessageBroker(int port, long heartbeatTimeoutMs, long heartbeatCheckIntervalMs) {
         this.port = port;
+        this.heartbeatTimeoutMs = heartbeatTimeoutMs;
+        this.heartbeatCheckIntervalMs = heartbeatCheckIntervalMs;
     }
 
     /**
@@ -52,7 +61,12 @@ public class MessageBroker {
         dispatchThread = new Thread(this::dispatchMessages, "Broker-Dispatch");
         dispatchThread.start();
 
-        System.out.println("[Broker] 消息中间件已启动，监听端口: " + port);
+        // 启动失活客户端清理线程
+        heartbeatMonitorThread = new Thread(this::monitorHeartbeats, "Broker-Heartbeat-Monitor");
+        heartbeatMonitorThread.setDaemon(true);
+        heartbeatMonitorThread.start();
+
+        System.out.println("[Broker] 消息中间件已启动，监听端口: " + getPort());
     }
 
     /**
@@ -107,6 +121,29 @@ public class MessageBroker {
     }
 
     /**
+     * 定期清理超过心跳超时时间未发送任何数据的客户端。
+     */
+    private void monitorHeartbeats() {
+        while (running) {
+            try {
+                Thread.sleep(heartbeatCheckIntervalMs);
+                long now = System.currentTimeMillis();
+                for (ClientHandler client : allClients) {
+                    if (now - client.getLastActivityTime() > heartbeatTimeoutMs) {
+                        System.out.println("[Broker] 客户端心跳超时，关闭连接: "
+                                + client.getRemoteAddress());
+                        client.closeConnection();
+                        removeClientFromAll(client);
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    /**
      * 停止 Broker
      */
     public void stop() {
@@ -130,8 +167,17 @@ public class MessageBroker {
         // 中断线程
         if (acceptThread != null) acceptThread.interrupt();
         if (dispatchThread != null) dispatchThread.interrupt();
+        if (heartbeatMonitorThread != null) heartbeatMonitorThread.interrupt();
 
         System.out.println("[Broker] 消息中间件已停止");
+    }
+
+    public int getPort() {
+        return serverSocket == null ? port : serverSocket.getLocalPort();
+    }
+
+    public int getConnectedClientCount() {
+        return allClients.size();
     }
 
     // ==================== 订阅管理 ====================
@@ -171,6 +217,7 @@ public class MessageBroker {
         private final Socket socket;
         private PrintWriter out;
         private BufferedReader in;
+        private volatile long lastActivityTime = System.currentTimeMillis();
 
         public ClientHandler(Socket socket) {
             this.socket = socket;
@@ -185,10 +232,14 @@ public class MessageBroker {
 
                 String line;
                 while ((line = in.readLine()) != null) {
+                    lastActivityTime = System.currentTimeMillis();
                     line = line.trim();
                     if (line.isEmpty()) continue;
 
-                    if (line.startsWith("SUBSCRIBE ")) {
+                    if (line.equals("PING")) {
+                        out.println("PONG");
+
+                    } else if (line.startsWith("SUBSCRIBE ")) {
                         String topic = line.substring(10).trim();
                         addSubscriber(topic, this);
                         out.println("OK SUBSCRIBED " + topic);
@@ -243,9 +294,17 @@ public class MessageBroker {
         }
 
         public void closeConnection() {
+            try { if (socket != null && !socket.isClosed()) socket.close(); } catch (IOException e) {}
             try { if (in != null) in.close(); } catch (IOException e) {}
             try { if (out != null) out.close(); } catch (Exception e) {}
-            try { if (socket != null && !socket.isClosed()) socket.close(); } catch (IOException e) {}
+        }
+
+        public long getLastActivityTime() {
+            return lastActivityTime;
+        }
+
+        public SocketAddress getRemoteAddress() {
+            return socket.getRemoteSocketAddress();
         }
     }
 
