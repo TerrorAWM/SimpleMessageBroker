@@ -1,5 +1,7 @@
 package broker;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * 图书借阅系统演示 + 吞吐率测试
  *
@@ -13,6 +15,12 @@ package broker;
  * 发布者：图书借阅服务
  */
 public class BookLendingDemo {
+
+    /** 演示用端口，可通过环境变量 BROKER_PORT 覆盖 */
+    public static final int BROKER_PORT =
+            System.getenv("BROKER_PORT") != null
+                    ? Integer.parseInt(System.getenv("BROKER_PORT"))
+                    : 9999;
 
     public static final String TOPIC_BORROWED = "book.borrowed";
     public static final String TOPIC_RETURNED = "book.returned";
@@ -34,14 +42,14 @@ public class BookLendingDemo {
 
         // ============ 第1步：启动 Broker ============
         System.out.println(">>> 第1步：启动消息中间件 Broker <<<");
-        broker = new MessageBroker(9999);
+        broker = new MessageBroker(BROKER_PORT);
         broker.start();
         Thread.sleep(300);
 
         // ============ 第2步：创建订阅者 ============
         System.out.println("\n>>> 第2步：创建订阅者 <<<");
 
-        notificationService = new BrokerClient("通知服务", "localhost", 9999,
+        notificationService = new BrokerClient("通知服务", "localhost", BROKER_PORT,
                 msg -> System.out.println("  [通知服务] onEvent -> "
                         + msg.getTopic() + " | " + msg.getPayload()));
         notificationService.connect();
@@ -50,7 +58,7 @@ public class BookLendingDemo {
         notificationService.subscribe(TOPIC_RESERVED);
         notificationService.subscribe(TOPIC_OVERDUE);
 
-        inventoryService = new BrokerClient("库存服务", "localhost", 9999,
+        inventoryService = new BrokerClient("库存服务", "localhost", BROKER_PORT,
                 msg -> {
                     String p = msg.getPayload();
                     if (msg.getTopic().equals(TOPIC_BORROWED)) {
@@ -63,7 +71,7 @@ public class BookLendingDemo {
         inventoryService.subscribe(TOPIC_BORROWED);
         inventoryService.subscribe(TOPIC_RETURNED);
 
-        statisticsService = new BrokerClient("统计服务", "localhost", 9999,
+        statisticsService = new BrokerClient("统计服务", "localhost", BROKER_PORT,
                 msg -> System.out.println("  [统计服务] onEvent -> 记录: "
                         + msg.getTopic() + " | " + msg.getPayload()));
         statisticsService.connect();
@@ -76,7 +84,7 @@ public class BookLendingDemo {
 
         // ============ 第3步：创建发布者 ============
         System.out.println("\n>>> 第3步：创建发布者（图书借阅服务）<<<");
-        bookService = new BrokerClient("图书借阅服务", "localhost", 9999, null);
+        bookService = new BrokerClient("图书借阅服务", "localhost", BROKER_PORT, null);
         bookService.connect();
         Thread.sleep(200);
 
@@ -170,58 +178,57 @@ public class BookLendingDemo {
         final int MESSAGE_COUNT = 100;
         final String PERF_TOPIC = "perf.test";
 
-        // 用于收集延迟数据
-        final long[] latencies = new long[MESSAGE_COUNT];
-        final int[] receivedCount = {0};
+        // 延迟以纳秒采集（System.nanoTime 单调、亚毫秒精度），单发布者单订阅者顺序到达
+        final long[] latenciesNs = new long[MESSAGE_COUNT];
+        final AtomicInteger receivedCount = new AtomicInteger(0);
 
-        // 创建专用测试订阅者
-        BrokerClient perfSubscriber = new BrokerClient("性能测试订阅者", "localhost", 9999,
+        // 订阅者从 payload 中解析发布方写入的发送时间戳，计算真正的端到端延迟
+        // （含 发布者→Broker→订阅者 全链路，而非仅 Broker 内部耗时）
+        BrokerClient perfSubscriber = new BrokerClient("性能测试订阅者", "localhost", BROKER_PORT,
                 msg -> {
-                    int idx = receivedCount[0];
+                    long now = System.nanoTime();
+                    long sentNs = parseLong(msg.getPayload(), "ts");
+                    int idx = receivedCount.getAndIncrement();
                     if (idx < MESSAGE_COUNT) {
-                        latencies[idx] = System.currentTimeMillis() - msg.getTimestamp();
+                        latenciesNs[idx] = now - sentNs;
                     }
-                    receivedCount[0]++;
                 });
         perfSubscriber.connect();
         perfSubscriber.subscribe(PERF_TOPIC);
         Thread.sleep(100);
 
-        // 开始计时，批量发布
-        System.out.println("  开始发布 " + MESSAGE_COUNT + " 条测试消息...");
-        long startTime = System.currentTimeMillis();
+        // 开始计时，异步批量发布（不逐条等待 ACK，反映中间件真实吞吐能力）
+        System.out.println("  开始发布 " + MESSAGE_COUNT + " 条测试消息（异步批量）...");
+        long startTime = System.nanoTime();
         for (int i = 0; i < MESSAGE_COUNT; i++) {
-            bookService.publish(PERF_TOPIC, "{\"seq\":" + i + "}");
+            String payload = "{\"seq\":" + i + ",\"ts\":" + System.nanoTime() + "}";
+            bookService.publishNoWait(PERF_TOPIC, payload);
         }
-        long publishEndTime = System.currentTimeMillis();
+        long publishEndTime = System.nanoTime();
 
         // 等待所有消息投递完成
-        long waitTimeout = startTime + 30000; // 最多等30秒
-        while (receivedCount[0] < MESSAGE_COUNT && System.currentTimeMillis() < waitTimeout) {
-            Thread.sleep(5);
+        long waitDeadline = System.nanoTime() + 30_000_000_000L; // 最多等30秒
+        while (receivedCount.get() < MESSAGE_COUNT && System.nanoTime() < waitDeadline) {
+            Thread.sleep(2);
         }
-        long endTime = System.currentTimeMillis();
+        long endTime = System.nanoTime();
 
-        int actualReceived = receivedCount[0];
-        long totalTimeMs = endTime - startTime;
-        long publishTimeMs = publishEndTime - startTime;
+        int actualReceived = Math.min(receivedCount.get(), MESSAGE_COUNT);
+        double totalTimeMs = (endTime - startTime) / 1_000_000.0;
+        double publishTimeMs = (publishEndTime - startTime) / 1_000_000.0;
 
-        // 计算吞吐率
-        double throughput = actualReceived > 0
-                ? actualReceived * 1000.0 / totalTimeMs
-                : 0;
+        // 吞吐率 = 成功投递数 / 从开始发布到全部接收完成的总时间
+        double throughput = actualReceived > 0 ? actualReceived * 1000.0 / totalTimeMs : 0;
 
-        // 计算延迟统计
-        long minLatency = Long.MAX_VALUE;
-        long maxLatency = Long.MIN_VALUE;
-        long sumLatency = 0;
+        // 延迟统计（纳秒 → 毫秒）
+        double minLatency = Double.MAX_VALUE, maxLatency = 0, sumLatency = 0;
         for (int i = 0; i < actualReceived; i++) {
-            long lat = latencies[i];
-            if (lat < minLatency) minLatency = lat;
-            if (lat > maxLatency) maxLatency = lat;
-            sumLatency += lat;
+            double latMs = latenciesNs[i] / 1_000_000.0;
+            if (latMs < minLatency) minLatency = latMs;
+            if (latMs > maxLatency) maxLatency = latMs;
+            sumLatency += latMs;
         }
-        double avgLatency = actualReceived > 0 ? sumLatency * 1.0 / actualReceived : 0;
+        double avgLatency = actualReceived > 0 ? sumLatency / actualReceived : 0;
 
         // 输出结果
         System.out.println();
@@ -229,16 +236,31 @@ public class BookLendingDemo {
         System.out.println("  测试消息总数:       " + MESSAGE_COUNT);
         System.out.println("  实际投递成功:       " + actualReceived);
         System.out.println("  消息丢失率:         " + (MESSAGE_COUNT - actualReceived) + " / " + MESSAGE_COUNT);
-        System.out.println("  总耗时:             " + totalTimeMs + " ms");
-        System.out.println("  其中发布耗时:       " + publishTimeMs + " ms");
+        System.out.println("  总耗时:             " + String.format("%.2f", totalTimeMs) + " ms");
+        System.out.println("  其中发布耗时:       " + String.format("%.2f", publishTimeMs) + " ms");
         System.out.println("  吞吐率:             " + String.format("%.1f", throughput) + " 条/秒");
-        System.out.println("  平均端到端延迟:     " + String.format("%.2f", avgLatency) + " ms");
-        System.out.println("  最小延迟:           " + minLatency + " ms");
-        System.out.println("  最大延迟:           " + maxLatency + " ms");
+        System.out.println("  平均端到端延迟:     " + String.format("%.3f", avgLatency) + " ms");
+        System.out.println("  最小延迟:           " + String.format("%.3f", actualReceived > 0 ? minLatency : 0) + " ms");
+        System.out.println("  最大延迟:           " + String.format("%.3f", maxLatency) + " ms");
         System.out.println("  ==========================================");
 
         // 清理
         perfSubscriber.disconnect();
+    }
+
+    /** 从形如 {"seq":1,"ts":123456} 的简单 JSON 文本中提取某个数字字段 */
+    private static long parseLong(String json, String key) {
+        String k = "\"" + key + "\":";
+        int s = json.indexOf(k);
+        if (s == -1) return System.nanoTime();
+        s += k.length();
+        int e = s;
+        while (e < json.length() && "-0123456789".indexOf(json.charAt(e)) >= 0) e++;
+        try {
+            return Long.parseLong(json.substring(s, e));
+        } catch (NumberFormatException ex) {
+            return System.nanoTime();
+        }
     }
 
     // ==================== 工具方法 ====================
