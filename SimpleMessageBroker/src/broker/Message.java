@@ -1,5 +1,8 @@
 package broker;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
 /**
  * 消息实体类
  * 包含 topic（主题）、payload（消息体，任意字符串，通常为 JSON）、timestamp（时间戳）
@@ -38,13 +41,13 @@ public class Message {
     }
 
     /**
-     * 序列化为 JSON 字符串（简易实现，无外部依赖）。
-     * payload 作为不透明字符串处理，统一做转义后写入，避免 payload 为非 JSON
-     * 文本（如普通字符串、含引号文本）时产生非法 JSON。
+     * payload 使用 Base64 编码后放入 JSON，保证换行、引号、反斜杠和首尾空格
+     * 都能在单行协议中无损传输。
      */
     public String toJson() {
         return "{\"topic\":\"" + escape(topic)
-                + "\",\"payload\":\"" + escape(payload)
+                + "\",\"payloadBase64\":\"" + Base64.getEncoder().encodeToString(
+                        (payload == null ? "" : payload).getBytes(StandardCharsets.UTF_8))
                 + "\",\"timestamp\":" + timestamp + "}";
     }
 
@@ -56,11 +59,12 @@ public class Message {
     }
 
     /**
-     * 从 JSON 字符串反序列化。payload 作为转义后的字符串读取并还原。
+     * 从 JSON 字符串反序列化。
      */
     public static Message fromJson(String json) {
         String topic = extractValue(json, "topic");
-        String payload = extractValue(json, "payload");
+        String payloadBase64 = extractValue(json, "payloadBase64");
+        String payload = new String(Base64.getDecoder().decode(payloadBase64), StandardCharsets.UTF_8);
         long timestamp = Long.parseLong(extractValue(json, "timestamp"));
         return new Message(topic, payload, timestamp);
     }
@@ -98,11 +102,20 @@ public class Message {
     }
 
     private static String unescape(String s) {
-        return s.replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-                .replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\t", "\t");
+        StringBuilder result = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != '\\' || i + 1 >= s.length()) {
+                result.append(c);
+                continue;
+            }
+            char escaped = s.charAt(++i);
+            if (escaped == 'n') result.append('\n');
+            else if (escaped == 'r') result.append('\r');
+            else if (escaped == 't') result.append('\t');
+            else result.append(escaped);
+        }
+        return result.toString();
     }
 
     @Override

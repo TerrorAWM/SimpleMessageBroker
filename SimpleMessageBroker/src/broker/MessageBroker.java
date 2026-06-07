@@ -4,6 +4,7 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 简易消息中间件 Broker（服务器）
@@ -20,6 +21,7 @@ public class MessageBroker {
     private final int port;
     private final long heartbeatTimeoutMs;
     private final long heartbeatCheckIntervalMs;
+    private final int maxClientConnections;
     private ServerSocket serverSocket;
     private volatile boolean running = false;
 
@@ -27,7 +29,7 @@ public class MessageBroker {
     private final ConcurrentHashMap<String, Set<ClientHandler>> topicSubscribers = new ConcurrentHashMap<>();
 
     // 消息缓冲队列（BlockingQueue 实现生产者-消费者模式）
-    private final LinkedBlockingQueue<Message> messageQueue = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<Message> messageQueue = new LinkedBlockingQueue<>(10000);
 
     private Thread acceptThread;
     private Thread dispatchThread;
@@ -40,30 +42,41 @@ public class MessageBroker {
     private final Set<ClientHandler> allClients = ConcurrentHashMap.newKeySet();
 
     public MessageBroker(int port) {
-        this(port, 15000, 3000);
+        this(port, 15000, 3000, 200);
     }
 
     public MessageBroker(int port, long heartbeatTimeoutMs, long heartbeatCheckIntervalMs) {
+        this(port, heartbeatTimeoutMs, heartbeatCheckIntervalMs, 200);
+    }
+
+    public MessageBroker(int port, long heartbeatTimeoutMs, long heartbeatCheckIntervalMs,
+                         int maxClientConnections) {
+        if (maxClientConnections <= 0) {
+            throw new IllegalArgumentException("maxClientConnections must be > 0");
+        }
         this.port = port;
         this.heartbeatTimeoutMs = heartbeatTimeoutMs;
         this.heartbeatCheckIntervalMs = heartbeatCheckIntervalMs;
+        this.maxClientConnections = maxClientConnections;
     }
 
     /**
      * 启动 Broker
      */
     public void start() throws IOException {
-        serverSocket = new ServerSocket(port);
+        serverSocket = new ServerSocket();
+        serverSocket.setReuseAddress(true);
+        serverSocket.bind(new InetSocketAddress(port));
         running = true;
 
         // 客户端连接线程池（带上限的缓存池，线程空闲 60s 回收，线程为守护线程）
         clientPool = new ThreadPoolExecutor(
-                0, 200, 60L, TimeUnit.SECONDS,
+                0, maxClientConnections, 60L, TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
                 new ThreadFactory() {
-                    private int seq = 0;
+                    private final AtomicInteger seq = new AtomicInteger();
                     public Thread newThread(Runnable r) {
-                        Thread t = new Thread(r, "Broker-Client-" + (seq++));
+                        Thread t = new Thread(r, "Broker-Client-" + seq.getAndIncrement());
                         t.setDaemon(true);
                         return t;
                     }
@@ -247,8 +260,11 @@ public class MessageBroker {
      */
     class ClientHandler implements Runnable {
         private final Socket socket;
-        private PrintWriter out;
+        private BufferedWriter out;
         private BufferedReader in;
+        private final BlockingQueue<String> outboundQueue = new ArrayBlockingQueue<>(1024);
+        private volatile boolean connectionOpen = true;
+        private Thread writerThread;
         private volatile long lastActivityTime = System.currentTimeMillis();
 
         public ClientHandler(Socket socket) {
@@ -259,52 +275,17 @@ public class MessageBroker {
         public void run() {
             try {
                 in = new BufferedReader(new InputStreamReader(socket.getInputStream(), "UTF-8"));
-                out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), "UTF-8"), true);
+                out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), "UTF-8"));
+                writerThread = new Thread(this::writeMessages,
+                        "Broker-Writer-" + socket.getRemoteSocketAddress());
+                writerThread.setDaemon(true);
+                writerThread.start();
 
                 String line;
                 while ((line = in.readLine()) != null) {
                     lastActivityTime = System.currentTimeMillis();
-                    line = line.trim();
-                    if (line.isEmpty()) continue;
-
-                    if (line.equals("PING")) {
-                        out.println("PONG");
-
-                    } else if (line.startsWith("SUBSCRIBE ")) {
-                        String topic = line.substring(10).trim();
-                        if (topic.isEmpty()) {
-                            out.println("ERROR 主题不能为空");
-                        } else {
-                            addSubscriber(topic, this);
-                            out.println("OK SUBSCRIBED " + topic);
-                        }
-
-                    } else if (line.startsWith("UNSUBSCRIBE ")) {
-                        String topic = line.substring(12).trim();
-                        if (topic.isEmpty()) {
-                            out.println("ERROR 主题不能为空");
-                        } else {
-                            removeSubscriber(topic, this);
-                            out.println("OK UNSUBSCRIBED " + topic);
-                        }
-
-                    } else if (line.startsWith("PUBLISH ")) {
-                        // 同步发布，格式: PUBLISH <topic> <payload>
-                        // 注意：OK PUBLISHED 表示消息已被中间件"接收并入队"，
-                        // 不代表已投递给订阅者（投递由分发线程异步完成）。
-                        handlePublish(line.substring(8), true);
-
-                    } else if (line.startsWith("PUB ")) {
-                        // 异步发布（不回 ACK），用于吞吐测试等高频场景，避免逐条往返
-                        handlePublish(line.substring(4), false);
-
-                    } else if (line.startsWith("QUIT")) {
-                        out.println("OK BYE");
-                        break;
-
-                    } else {
-                        out.println("ERROR 未知命令: " + line);
-                    }
+                    if (line.trim().isEmpty()) continue;
+                    handleLine(line);
                 }
             } catch (IOException e) {
                 // 客户端断开连接
@@ -317,42 +298,116 @@ public class MessageBroker {
             }
         }
 
+        private void writeMessages() {
+            try {
+                while (connectionOpen) {
+                    String line = outboundQueue.take();
+                    out.write(line);
+                    out.newLine();
+                    out.flush();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException e) {
+                closeConnection();
+            }
+        }
+
+        private void handleLine(String line) throws IOException, InterruptedException {
+            if (line.startsWith("REQ ")) {
+                int separator = line.indexOf(' ', 4);
+                if (separator < 0) {
+                    sendLine("RES 0 ERROR 非法请求");
+                    return;
+                }
+                String requestId = line.substring(4, separator);
+                String response = handleCommand(line.substring(separator + 1));
+                sendLine("RES " + requestId + " " + response);
+                return;
+            }
+            String response = handleCommand(line);
+            if (response != null) sendLine(response);
+        }
+
+        private String handleCommand(String line) throws IOException {
+            if (line.equals("PING")) {
+                return "PONG";
+            } else if (line.startsWith("SUBSCRIBE ")) {
+                String topic = line.substring(10).trim();
+                if (!isValidTopic(topic)) return "ERROR 主题不能为空且不能包含空格";
+                addSubscriber(topic, this);
+                return "OK SUBSCRIBED " + topic;
+            } else if (line.startsWith("UNSUBSCRIBE ")) {
+                String topic = line.substring(12).trim();
+                if (!isValidTopic(topic)) return "ERROR 主题不能为空且不能包含空格";
+                removeSubscriber(topic, this);
+                return "OK UNSUBSCRIBED " + topic;
+            } else if (line.startsWith("PUBLISH64 ")) {
+                return handlePublish(line.substring(10), true, true);
+            } else if (line.startsWith("PUB64 ")) {
+                return handlePublish(line.substring(6), false, true);
+            } else if (line.startsWith("PUBLISH ")) {
+                return handlePublish(line.substring(8), true, false);
+            } else if (line.startsWith("PUB ")) {
+                return handlePublish(line.substring(4), false, false);
+            } else if (line.equals("QUIT")) {
+                closeConnection();
+                return "OK BYE";
+            }
+            return "ERROR 未知命令: " + line;
+        }
+
         /**
          * 解析并入队一条发布消息。
          * @param body  "PUBLISH "/"PUB " 之后的内容，形如 "<topic> <payload>"
          * @param ack   是否需要回送 OK/ERROR 响应
          */
-        private void handlePublish(String body, boolean ack) throws InterruptedException {
-            String rest = body.trim();
-            int spaceIdx = rest.indexOf(' ');
+        private String handlePublish(String body, boolean ack, boolean base64) {
+            int spaceIdx = body.indexOf(' ');
             if (spaceIdx <= 0) {
-                if (ack) out.println("ERROR 格式错误, 应为: PUBLISH <topic> <payload>");
-                return;
+                return ack ? "ERROR 格式错误, 应为: PUBLISH <topic> <payload>" : null;
             }
-            String topic = rest.substring(0, spaceIdx).trim();
-            String payload = rest.substring(spaceIdx + 1).trim();
-            if (topic.isEmpty()) {
-                if (ack) out.println("ERROR 主题不能为空");
-                return;
+            String topic = body.substring(0, spaceIdx);
+            String payload = body.substring(spaceIdx + 1);
+            if (!isValidTopic(topic)) {
+                return ack ? "ERROR 主题不能为空且不能包含空格" : null;
             }
-            messageQueue.put(new Message(topic, payload));  // 放入消息队列
-            if (ack) out.println("OK PUBLISHED " + topic);
+            if (base64) {
+                try {
+                    payload = new String(Base64.getDecoder().decode(payload), "UTF-8");
+                } catch (IllegalArgumentException | UnsupportedEncodingException e) {
+                    return ack ? "ERROR payload Base64 格式错误" : null;
+                }
+            }
+            if (!messageQueue.offer(new Message(topic, payload))) {
+                System.err.println("[Broker] 消息队列已满，拒绝发布: topic=" + topic);
+                return ack ? "ERROR 消息队列已满" : null;
+            }
             System.out.println("[Broker] 收到发布消息: topic=" + topic);
+            return ack ? "OK PUBLISHED " + topic : null;
         }
 
         /**
          * 向该客户端发送消息（由分发线程调用）。
          * @return true 表示写入成功；false 表示连接已失效（写入出错），需由调用方清理
          */
-        public synchronized boolean sendMessage(String wireMsg) {
-            if (out == null) return false;
-            out.println("MESSAGE " + wireMsg);
-            out.flush();
-            // PrintWriter 不抛 IOException，必须显式检查错误状态才能感知断开的连接
-            return !out.checkError();
+        public boolean sendMessage(String wireMsg) {
+            try {
+                sendLine("MESSAGE " + wireMsg);
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+
+        private void sendLine(String line) throws IOException {
+            if (!connectionOpen || out == null) throw new EOFException("连接输出流尚未初始化");
+            if (!outboundQueue.offer(line)) throw new IOException("客户端发送队列已满");
         }
 
         public void closeConnection() {
+            connectionOpen = false;
+            if (writerThread != null) writerThread.interrupt();
             try { if (socket != null && !socket.isClosed()) socket.close(); } catch (IOException e) {}
             try { if (in != null) in.close(); } catch (IOException e) {}
             try { if (out != null) out.close(); } catch (Exception e) {}
@@ -365,6 +420,11 @@ public class MessageBroker {
         public SocketAddress getRemoteAddress() {
             return socket.getRemoteSocketAddress();
         }
+    }
+
+    private static boolean isValidTopic(String topic) {
+        return topic != null && !topic.isEmpty()
+                && topic.chars().noneMatch(Character::isWhitespace);
     }
 
     // ==================== 入口 ====================

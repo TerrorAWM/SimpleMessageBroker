@@ -1,6 +1,8 @@
 package broker;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 图书借阅系统演示 + 吞吐率测试
@@ -181,6 +183,7 @@ public class BookLendingDemo {
         // 延迟以纳秒采集（System.nanoTime 单调、亚毫秒精度），单发布者单订阅者顺序到达
         final long[] latenciesNs = new long[MESSAGE_COUNT];
         final AtomicInteger receivedCount = new AtomicInteger(0);
+        final CountDownLatch receivedLatch = new CountDownLatch(MESSAGE_COUNT);
 
         // 订阅者从 payload 中解析发布方写入的发送时间戳，计算真正的端到端延迟
         // （含 发布者→Broker→订阅者 全链路，而非仅 Broker 内部耗时）
@@ -191,13 +194,14 @@ public class BookLendingDemo {
                     int idx = receivedCount.getAndIncrement();
                     if (idx < MESSAGE_COUNT) {
                         latenciesNs[idx] = now - sentNs;
+                        receivedLatch.countDown();
                     }
                 });
         perfSubscriber.connect();
         perfSubscriber.subscribe(PERF_TOPIC);
         Thread.sleep(100);
 
-        // 开始计时，异步批量发布（不逐条等待 ACK，反映中间件真实吞吐能力）
+        // 开始计时，异步批量发布（不逐条等待 ACK，测量当前场景的投递吞吐）
         System.out.println("  开始发布 " + MESSAGE_COUNT + " 条测试消息（异步批量）...");
         long startTime = System.nanoTime();
         for (int i = 0; i < MESSAGE_COUNT; i++) {
@@ -207,10 +211,7 @@ public class BookLendingDemo {
         long publishEndTime = System.nanoTime();
 
         // 等待所有消息投递完成
-        long waitDeadline = System.nanoTime() + 30_000_000_000L; // 最多等30秒
-        while (receivedCount.get() < MESSAGE_COUNT && System.nanoTime() < waitDeadline) {
-            Thread.sleep(2);
-        }
+        receivedLatch.await(30, TimeUnit.SECONDS);
         long endTime = System.nanoTime();
 
         int actualReceived = Math.min(receivedCount.get(), MESSAGE_COUNT);
@@ -248,18 +249,18 @@ public class BookLendingDemo {
         perfSubscriber.disconnect();
     }
 
-    /** 从形如 {"seq":1,"ts":123456} 的简单 JSON 文本中提取某个数字字段 */
+    /** 从形如 {"seq":1,"ts":123456} 的简单 JSON 文本中提取某个数字字段。 */
     private static long parseLong(String json, String key) {
         String k = "\"" + key + "\":";
         int s = json.indexOf(k);
-        if (s == -1) return System.nanoTime();
+        if (s == -1) throw new IllegalArgumentException("缺少数字字段: " + key);
         s += k.length();
         int e = s;
         while (e < json.length() && "-0123456789".indexOf(json.charAt(e)) >= 0) e++;
         try {
             return Long.parseLong(json.substring(s, e));
         } catch (NumberFormatException ex) {
-            return System.nanoTime();
+            throw new IllegalArgumentException("非法数字字段: " + key, ex);
         }
     }
 

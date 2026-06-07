@@ -2,304 +2,354 @@ package broker;
 
 import java.io.*;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * 消息中间件客户端 API
- *
- * 功能：
- * - 连接到 Broker（Socket 通信）
- * - 订阅/取消订阅主题
- * - 发布消息到指定主题（同步 publish / 异步 publishNoWait）
- * - 通过 onEvent 回调接口接收消息
- * - PING/PONG 心跳保活；检测到 Broker 失联后自动重连并恢复订阅
- *
- * 线程模型：
- * - 后台 reader 线程是唯一从 Socket 读取数据的线程
- * - MESSAGE 行 → 触发 listener.onEvent() 异步回调
- * - OK/ERROR 行 → 放入 responseQueue 供 subscribe/publish 等同步方法获取
- * - 每次请求-响应由 requestLock 串行化，避免并发调用时响应错配
- */
+/** 消息中间件客户端 API。 */
 public class BrokerClient {
 
-    /** 消息监听器回调接口（onEvent） */
     public interface MessageListener {
         void onEvent(Message message);
     }
+
+    private static final long RESPONSE_TIMEOUT_SECONDS = 10;
 
     private final String clientId;
     private final String host;
     private final int port;
     private final MessageListener listener;
     private final long heartbeatIntervalMs;
-
-    // 重连参数
     private final int maxReconnectAttempts;
     private final long reconnectDelayMs;
-    /** 连续多久（毫秒）未收到 PONG 即判定 Broker 失联并触发重连 */
     private final long deadConnectionTimeoutMs;
 
     private volatile Socket socket;
-    private volatile PrintWriter out;
+    private volatile BufferedWriter out;
     private volatile BufferedReader in;
-    private Thread readerThread;
-    private ScheduledExecutorService heartbeatExecutor;
-    private volatile boolean connected = false;
-    private volatile boolean reconnecting = false;
+    private volatile ScheduledExecutorService heartbeatExecutor;
+    private volatile boolean connected;
+    private volatile boolean reconnecting;
     private volatile long lastPongTime;
 
-    /** 已订阅主题集合，重连后用于自动恢复订阅 */
     private final Set<String> subscriptions = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, CompletableFuture<String>> pendingResponses =
+            new ConcurrentHashMap<>();
+    private final AtomicLong requestIds = new AtomicLong();
+    private final Object connectionLock = new Object();
+    private final Object writeLock = new Object();
 
-    /** 同步响应队列：后台 reader 线程将 OK/ERROR 行放入此队列 */
-    private final BlockingQueue<String> responseQueue = new LinkedBlockingQueue<>();
-
-    /** 串行化"发送命令 + 等待响应"，保证响应与请求一一对应 */
-    private final Object requestLock = new Object();
-
-    /**
-     * @param clientId 客户端标识
-     * @param host     Broker 主机地址
-     * @param port     Broker 端口
-     * @param listener 消息回调（可为 null，仅发布消息时无需回调）
-     */
     public BrokerClient(String clientId, String host, int port, MessageListener listener) {
         this(clientId, host, port, listener, 3000);
     }
 
     public BrokerClient(String clientId, String host, int port, MessageListener listener,
                         long heartbeatIntervalMs) {
+        this(clientId, host, port, listener, heartbeatIntervalMs, 5);
+    }
+
+    public BrokerClient(String clientId, String host, int port, MessageListener listener,
+                        long heartbeatIntervalMs, int maxReconnectAttempts) {
+        if (heartbeatIntervalMs <= 0) {
+            throw new IllegalArgumentException("heartbeatIntervalMs must be > 0");
+        }
+        if (maxReconnectAttempts < 0) {
+            throw new IllegalArgumentException("maxReconnectAttempts must be >= 0");
+        }
         this.clientId = clientId;
         this.host = host;
         this.port = port;
         this.listener = listener;
         this.heartbeatIntervalMs = heartbeatIntervalMs;
-        // 连续 5 个心跳周期未收到 PONG 即判定失联；重连最多 5 次，每次间隔 1 个心跳周期
         this.deadConnectionTimeoutMs = heartbeatIntervalMs * 5;
-        this.maxReconnectAttempts = 5;
+        this.maxReconnectAttempts = maxReconnectAttempts;
         this.reconnectDelayMs = heartbeatIntervalMs;
     }
 
-    /**
-     * 连接到 Broker
-     */
     public void connect() throws IOException {
-        openSocket();
-        connected = true;
-        startHeartbeat();
+        synchronized (connectionLock) {
+            if (connected && isSocketUsable(socket)) return;
+            connected = true;
+            try {
+                openSocket();
+            } catch (IOException e) {
+                connected = false;
+                throw e;
+            }
+            startHeartbeat();
+        }
         System.out.println("[" + clientId + "] 已连接到 Broker " + host + ":" + port);
     }
 
-    /** 建立 Socket 并启动该连接专属的 reader 线程 */
     private void openSocket() throws IOException {
-        Socket s = new Socket(host, port);
-        PrintWriter o = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), "UTF-8"), true);
-        BufferedReader i = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
-        synchronized (this) {
-            this.socket = s;
-            this.out = o;
-            this.in = i;
+        Socket newSocket = new Socket(host, port);
+        BufferedWriter newOut = new BufferedWriter(
+                new OutputStreamWriter(newSocket.getOutputStream(), StandardCharsets.UTF_8));
+        BufferedReader newIn = new BufferedReader(
+                new InputStreamReader(newSocket.getInputStream(), StandardCharsets.UTF_8));
+        synchronized (connectionLock) {
+            socket = newSocket;
+            out = newOut;
+            in = newIn;
+            lastPongTime = System.currentTimeMillis();
+            Thread thread = new Thread(() -> readMessages(newSocket, newIn), clientId + "-Reader");
+            thread.setDaemon(true);
+            thread.start();
         }
-        lastPongTime = System.currentTimeMillis();
-
-        // 每条连接绑定自己的 reader（捕获本连接的 in），避免重连切换流时新旧线程混读
-        readerThread = new Thread(() -> readMessages(i), clientId + "-Reader");
-        readerThread.setDaemon(true);
-        readerThread.start();
     }
 
-    /**
-     * 订阅主题
-     */
     public void subscribe(String topic) throws IOException {
-        subscriptions.add(topic);
+        validateTopic(topic);
         String response = sendAndWait("SUBSCRIBE " + topic);
+        requireOk(response, "订阅失败");
+        subscriptions.add(topic);
         System.out.println("[" + clientId + "] 订阅主题 [" + topic + "] → " + response);
     }
 
-    /**
-     * 取消订阅主题
-     */
     public void unsubscribe(String topic) throws IOException {
-        subscriptions.remove(topic);
+        validateTopic(topic);
         String response = sendAndWait("UNSUBSCRIBE " + topic);
+        requireOk(response, "取消订阅失败");
+        subscriptions.remove(topic);
         System.out.println("[" + clientId + "] 取消订阅 [" + topic + "] → " + response);
     }
 
-    /**
-     * 同步发布消息：发送后等待 Broker 的 OK/ERROR 确认（确认表示已被中间件接收入队）。
-     * @param topic   主题
-     * @param payload 消息体（字符串，通常为 JSON）
-     */
     public void publish(String topic, String payload) throws IOException {
-        String response = sendAndWait("PUBLISH " + topic + " " + payload);
+        validateTopic(topic);
+        String response = sendAndWait("PUBLISH64 " + topic + " " + encodePayload(payload));
+        requireOk(response, "发布失败");
         System.out.println("[" + clientId + "] 发布消息 → topic=[" + topic + "], 响应: " + response);
     }
 
-    /**
-     * 异步发布消息：发送后立即返回，不等待 ACK。
-     * 适用于吞吐测试等高频场景，避免逐条请求-响应往返成为瓶颈。
-     */
-    public void publishNoWait(String topic, String payload) {
-        sendCommand("PUB " + topic + " " + payload);
+    public void publishNoWait(String topic, String payload) throws IOException {
+        validateTopic(topic);
+        sendLine("PUB64 " + topic + " " + encodePayload(payload));
     }
 
-    /**
-     * 断开连接
-     */
     public void disconnect() {
         connected = false;
-        if (heartbeatExecutor != null) heartbeatExecutor.shutdownNow();
-        try { sendCommand("QUIT"); } catch (Exception e) {}
-        if (readerThread != null) readerThread.interrupt();
-        closeStreams();
+        reconnecting = false;
+        ScheduledExecutorService executor = heartbeatExecutor;
+        if (executor != null) executor.shutdownNow();
+        try { sendLine("QUIT"); } catch (IOException ignored) {}
+        closeCurrentConnection();
+        failPending(new IOException("客户端已断开连接"));
         System.out.println("[" + clientId + "] 已断开连接");
     }
 
-    // ---- 内部方法 ----
-
-    private void sendCommand(String cmd) {
-        PrintWriter o;
-        synchronized (this) {
-            o = out;
+    private String sendAndWait(String command) throws IOException {
+        ensureConnected();
+        long requestId = requestIds.incrementAndGet();
+        CompletableFuture<String> future = new CompletableFuture<>();
+        pendingResponses.put(requestId, future);
+        try {
+            sendLine("REQ " + requestId + " " + command);
+            return future.get(RESPONSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new IOException("等待 Broker 响应超时: " + command, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("等待 Broker 响应时被中断", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException) throw (IOException) cause;
+            throw new IOException("Broker 请求失败", cause);
+        } finally {
+            pendingResponses.remove(requestId);
         }
-        if (o == null) {
-            throw new IllegalStateException("客户端尚未连接");
-        }
-        o.println(cmd);
-        o.flush();
     }
 
-    /** 发送命令并等待其响应；整个过程串行化以保证响应不被其他请求抢走 */
-    private String sendAndWait(String cmd) {
-        synchronized (requestLock) {
-            responseQueue.clear(); // 丢弃可能残留的过期响应
-            sendCommand(cmd);
-            return waitResponse();
+    private void sendLine(String line) throws IOException {
+        ensureConnected();
+        synchronized (writeLock) {
+            BufferedWriter writer = out;
+            Socket currentSocket = socket;
+            if (writer == null || !isSocketUsable(currentSocket)) {
+                throw new IOException("客户端未连接到 Broker");
+            }
+            try {
+                writer.write(line);
+                writer.newLine();
+                writer.flush();
+            } catch (IOException e) {
+                handleConnectionLoss(currentSocket, e);
+                throw e;
+            }
         }
     }
 
     private void startHeartbeat() {
+        if (heartbeatExecutor != null && !heartbeatExecutor.isShutdown()) return;
         heartbeatExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread thread = new Thread(r, clientId + "-Heartbeat");
             thread.setDaemon(true);
             return thread;
         });
-        // 用 fixedDelay 而非 fixedRate，避免重连耗时导致任务堆积
         heartbeatExecutor.scheduleWithFixedDelay(() -> {
-            if (!connected) return;
+            if (!connected || reconnecting) return;
             try {
-                sendCommand("PING");
-            } catch (Exception e) {
-                // 发送失败，连接可能已断，交由下面的失联判定处理
+                sendLine("PING");
+            } catch (IOException ignored) {
+                return;
             }
-            // 失联检测：长时间未收到 PONG 则尝试重连
             if (System.currentTimeMillis() - lastPongTime > deadConnectionTimeoutMs) {
-                attemptReconnect();
+                handleConnectionLoss(socket, new IOException("连续多个心跳周期未收到 PONG"));
             }
         }, heartbeatIntervalMs, heartbeatIntervalMs, TimeUnit.MILLISECONDS);
     }
 
-    /**
-     * 检测到 Broker 失联后尝试重连，并恢复此前的订阅关系。
-     */
+    private void handleConnectionLoss(Socket failedSocket, IOException cause) {
+        if (!connected) return;
+        synchronized (connectionLock) {
+            if (failedSocket != socket || !connected) return;
+            if (reconnecting) {
+                closeConnection(failedSocket, in, out);
+                socket = null;
+                in = null;
+                out = null;
+                failPending(cause);
+                return;
+            }
+            reconnecting = true;
+            closeConnection(failedSocket, in, out);
+            socket = null;
+            in = null;
+            out = null;
+            failPending(cause);
+        }
+        Thread reconnectThread = new Thread(this::attemptReconnect, clientId + "-Reconnect");
+        reconnectThread.setDaemon(true);
+        reconnectThread.start();
+    }
+
     private void attemptReconnect() {
-        if (!connected || reconnecting) return;
-        reconnecting = true;
         System.out.println("[" + clientId + "] 检测到连接异常，开始重连...");
-        closeStreams();
         try {
             for (int attempt = 1; connected && attempt <= maxReconnectAttempts; attempt++) {
                 try {
                     openSocket();
-                    // 恢复订阅
                     for (String topic : subscriptions) {
-                        sendCommand("SUBSCRIBE " + topic);
+                        String response = sendAndWait("SUBSCRIBE " + topic);
+                        requireOk(response, "恢复订阅失败");
                     }
                     System.out.println("[" + clientId + "] 重连成功（第 " + attempt + " 次尝试），已恢复 "
                             + subscriptions.size() + " 个订阅");
                     return;
                 } catch (IOException e) {
+                    closeCurrentConnection();
                     System.err.println("[" + clientId + "] 第 " + attempt + " 次重连失败: " + e.getMessage());
-                    try {
-                        Thread.sleep(reconnectDelayMs);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        return;
+                    if (attempt < maxReconnectAttempts && connected) {
+                        try {
+                            Thread.sleep(reconnectDelayMs);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
                     }
                 }
             }
-            System.err.println("[" + clientId + "] 重连失败，已放弃");
+            if (connected) {
+                connected = false;
+                System.err.println("[" + clientId + "] 重连失败，已放弃");
+            }
         } finally {
             reconnecting = false;
         }
     }
 
-    /**
-     * 阻塞等待同步响应（从 responseQueue 中取）
-     */
-    private String waitResponse() {
-        try {
-            return responseQueue.poll(10, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        }
-    }
-
-    /**
-     * 后台线程：读取 Broker 响应（每条连接一个，读取自身绑定的 reader）
-     * - MESSAGE 行 → 触发 listener.onEvent() 回调
-     * - PONG 行   → 更新心跳时间
-     * - 其他行（OK/ERROR）→ 放入 responseQueue 供同步方法消费
-     */
-    private void readMessages(BufferedReader reader) {
+    private void readMessages(Socket sourceSocket, BufferedReader reader) {
         try {
             String line;
-            while (connected && (line = reader.readLine()) != null) {
+            while (connected && sourceSocket == socket && (line = reader.readLine()) != null) {
                 if (line.startsWith("MESSAGE ")) {
-                    String jsonStr = line.substring(8).trim();
                     try {
-                        Message msg = Message.fromJson(jsonStr);
-                        if (listener != null) {
-                            listener.onEvent(msg);
-                        }
+                        Message message = Message.fromJson(line.substring(8));
+                        if (listener != null) listener.onEvent(message);
                     } catch (Exception e) {
                         System.err.println("[" + clientId + "] 解析消息失败: " + e.getMessage());
                     }
                 } else if (line.equals("PONG")) {
                     lastPongTime = System.currentTimeMillis();
+                } else if (line.startsWith("RES ")) {
+                    completeResponse(line);
                 } else {
-                    // 同步响应（OK/ERROR），放入队列供 subscribe/publish/unsubscribe 消费
-                    responseQueue.put(line);
+                    System.err.println("[" + clientId + "] 收到无法匹配的响应: " + line);
                 }
             }
-        } catch (IOException e) {
-            // 连接断开：若仍处于"已连接"状态且未在重连中，说明是异常断开
-            if (connected && !reconnecting) {
-                System.err.println("[" + clientId + "] 读取消息异常: " + e.getMessage());
+            if (connected && sourceSocket == socket) {
+                handleConnectionLoss(sourceSocket, new EOFException("Broker 已关闭连接"));
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (IOException e) {
+            if (connected && sourceSocket == socket) handleConnectionLoss(sourceSocket, e);
         }
     }
 
-    private void closeStreams() {
-        Socket s;
-        BufferedReader i;
-        PrintWriter o;
-        synchronized (this) {
-            s = socket; i = in; o = out;
+    private void completeResponse(String line) {
+        int separator = line.indexOf(' ', 4);
+        if (separator < 0) return;
+        try {
+            long requestId = Long.parseLong(line.substring(4, separator));
+            CompletableFuture<String> future = pendingResponses.get(requestId);
+            if (future != null) future.complete(line.substring(separator + 1));
+        } catch (NumberFormatException ignored) {
+            System.err.println("[" + clientId + "] 收到非法响应: " + line);
         }
-        try { if (s != null && !s.isClosed()) s.close(); } catch (IOException e) {}
-        try { if (i != null) i.close(); } catch (IOException e) {}
-        try { if (o != null) o.close(); } catch (Exception e) {}
+    }
+
+    private void closeCurrentConnection() {
+        synchronized (connectionLock) {
+            Socket oldSocket = socket;
+            BufferedReader oldIn = in;
+            BufferedWriter oldOut = out;
+            socket = null;
+            in = null;
+            out = null;
+            closeConnection(oldSocket, oldIn, oldOut);
+        }
+    }
+
+    private static void closeConnection(Socket socket, BufferedReader reader, BufferedWriter writer) {
+        try { if (socket != null) socket.close(); } catch (IOException ignored) {}
+        try { if (reader != null) reader.close(); } catch (IOException ignored) {}
+        try { if (writer != null) writer.close(); } catch (IOException ignored) {}
+    }
+
+    private void failPending(IOException error) {
+        for (CompletableFuture<String> future : pendingResponses.values()) {
+            future.completeExceptionally(error);
+        }
+        pendingResponses.clear();
+    }
+
+    private void ensureConnected() throws IOException {
+        if (!connected) throw new IOException("客户端尚未连接");
+    }
+
+    private static boolean isSocketUsable(Socket socket) {
+        return socket != null && socket.isConnected() && !socket.isClosed();
+    }
+
+    private static void validateTopic(String topic) {
+        if (topic == null || topic.isEmpty() || topic.chars().anyMatch(Character::isWhitespace)) {
+            throw new IllegalArgumentException("topic 不能为空且不能包含空白字符");
+        }
+    }
+
+    private static String encodePayload(String payload) {
+        return Base64.getEncoder().encodeToString(
+                (payload == null ? "" : payload).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void requireOk(String response, String action) throws IOException {
+        if (response == null || !response.startsWith("OK ")) {
+            throw new IOException(action + ": " + response);
+        }
     }
 
     public boolean isConnected() {
-        Socket s = socket;
-        return connected && s != null && !s.isClosed();
+        return connected && isSocketUsable(socket);
     }
 
     public long getLastPongTime() {
